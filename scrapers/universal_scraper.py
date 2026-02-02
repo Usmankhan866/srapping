@@ -268,21 +268,33 @@ class UniversalVenueScraper:
         """
         text_lower = text.lower()
         
-        # Check for explicit status
-        if 'closed' in text_lower:
-            # Check if it's about opening hours vs venue being closed
-            if 'opening hours' not in text_lower:
-                return "Closed"
+        # Check for explicit closed status
+        if 'permanently closed' in text_lower or 'venue closed' in text_lower:
+            return "Closed"
         
-        if any(word in text_lower for word in ['coming soon', 'opening soon', 'under construction']):
+        # Check for "Opening Soon"
+        if any(word in text_lower for word in ['coming soon', 'opening soon', 'under construction', 'opening in']):
             return "Opening Soon"
         
-        # Look for positive indicators
-        if any(word in text_lower for word in ['open', 'book now', 'booking system', 'opening hours:']):
+        # Look for "Closed" in opening hours (e.g., "Closed Open" means some days closed, but venue is open)
+        # Check for strong "Open" indicators
+        if any(word in text_lower for word in ['book online', 'booking system:', 'book now', 'playtomic', 'book courts']):
             return "Open"
         
-        # Default to Open if courts are mentioned
-        return "Open"
+        # Check opening hours pattern
+        opening_hours_match = re.search(r'opening hours[:\s]+.*?(\d{2}:\d{2}\s*-\s*\d{2}:\d{2})', text_lower)
+        if opening_hours_match:
+            return "Open"
+        
+        # If we see "Closed Open" pattern (day labels), venue is operational
+        if re.search(r'closed\s+open', text_lower):
+            return "Open"
+        
+        # Default to "Open" if courts and contact info are present
+        if 'courts:' in text_lower or 'indoor' in text_lower or 'outdoor' in text_lower:
+            return "Open"
+        
+        return "Unknown"
     
     def _extract_from_tables(self, soup: BeautifulSoup, source_url: str) -> List[Dict[str, Any]]:
         """
@@ -390,99 +402,118 @@ class UniversalVenueScraper:
                 if addr_text and len(addr_text) > 10:
                     return addr_text
         
-        # Extract from text - look for location pattern: "City, Postcode Region Area"
-        if postcode:
-            # Find text around postcode
-            lines = text.split('\n')
-            address_lines = []
+        if not postcode:
+            return ""
+        
+        # Extract just the city/town and postcode with region
+        # Pattern: "City, Postcode Region"
+        text_upper = text.upper()
+        postcode_idx = text_upper.find(postcode)
+        
+        if postcode_idx > -1:
+            # Get text before postcode (likely contains city)
+            before_postcode = text[:postcode_idx].strip()
             
-            for i, line in enumerate(lines):
-                line = line.strip()
-                if postcode in line.upper():
-                    # Get this line and surrounding lines
-                    start = max(0, i - 2)
-                    end = min(len(lines), i + 3)
-                    address_lines = [l.strip() for l in lines[start:end] if l.strip()]
+            # Get last 1-2 words before postcode (likely city name)
+            words_before = before_postcode.split()
+            city = ""
+            
+            # Take last word(s) that look like a city name (capitalized, not common words)
+            skip_words = ['book', 'online', 'played', 'this', 'court', 'completed', 'no', 'items', 'found']
+            for word in reversed(words_before[-5:]):  # Check last 5 words
+                word_clean = word.strip('.,;:')
+                if word_clean and len(word_clean) > 2 and word_clean.lower() not in skip_words:
+                    city = word_clean
                     break
             
-            if address_lines:
-                # Clean and join
-                address = ' '.join(address_lines)
-                # Remove duplicates and clean
-                parts = []
-                seen = set()
-                for part in address.split():
-                    if part.upper() not in seen:
-                        parts.append(part)
-                        seen.add(part.upper())
-                return clean_text(' '.join(parts)[:200])
+            # Get text after postcode (likely contains region)
+            after_postcode = text[postcode_idx + len(postcode):].strip()
+            region_words = after_postcode.split()[:4]  # Take first few words after postcode
+            
+            # Build clean address: "City, Postcode Region"
+            region = ""
+            for word in region_words:
+                word_clean = word.strip('.,;:')
+                # Stop at common delimiters
+                if word_clean.lower() in ['book', 'outdoor', 'indoor', 'covered', 'courts:', 'singles', 'play']:
+                    break
+                if word_clean:
+                    region += word_clean + " "
+            
+            region = region.strip()
+            
+            if city:
+                return f"{city}, {postcode} {region}".strip()
+            else:
+                return f"{postcode} {region}".strip()
         
-        # Try to find city, region pattern
-        regions = ['Greater Manchester', 'Greater London', 'West Midlands', 'South Yorkshire', 
-                   'West Yorkshire', 'Merseyside', 'Tyne and Wear',
-                   'Cheshire', 'Lancashire', 'Yorkshire', 'Kent', 'Essex', 'Sussex', 
-                   'Hampshire', 'Berkshire', 'Buckinghamshire', 'Hertfordshire',
-                   'North West', 'North East', 'South East', 'South West', 'East Midlands', 'West Midlands',
-                   'East of England', 'London', 'Yorkshire and the Humber']
-        
-        for region in regions:
-            if region in text:
-                # Find context around region
-                idx = text.find(region)
-                start = max(0, idx - 100)
-                end = min(len(text), idx + len(region) + 50)
-                context = text[start:end]
-                
-                # Clean up
-                context = clean_text(context)
-                if postcode and postcode in context:
-                    return context[:200]
-        
-        # Fallback: return first 200 chars with postcode
-        if postcode and postcode in text:
-            idx = text.index(postcode)
-            start = max(0, idx - 50)
-            end = min(len(text), idx + 100)
-            return clean_text(text[start:end])
-        
-        # Last resort: return beginning of text
-        return clean_text(text[:200])
+        return ""
     
     def _extract_pricing(self, text: str, price_type: str) -> str:
         """
         Extract pricing information from text
         """
         text_lower = text.lower()
+        original_text = text  # Keep original for £ symbol
         
+        # Look for the pricing section first
+        pricing_section_match = re.search(r'pricing[:\s]+(.{0,150})', text_lower, re.IGNORECASE)
+        
+        if pricing_section_match:
+            pricing_section = pricing_section_match.group(1)
+            pricing_section_original = original_text[pricing_section_match.start():pricing_section_match.end()]
+            
+            # Extract peak/off-peak pricing patterns
+            # Pattern 1: "Peak: ££ / Off-Peak: ££"
+            peak_offpeak = re.search(r'peak[:\s]+([£\s]+)[\s/]*off[- ]peak[:\s]+([£\s]+)', pricing_section_original, re.IGNORECASE)
+            if peak_offpeak:
+                peak = peak_offpeak.group(1).strip()
+                offpeak = peak_offpeak.group(2).strip()
+                
+                if price_type == 'membership':
+                    return ""  # Peak/off-peak is not for membership
+                else:
+                    # Return formatted pricing
+                    return f"Peak: {peak} / Off-Peak: {offpeak}"
+            
+            # Pattern 2: "Peak: £XX / Off-Peak: £XX"
+            peak_offpeak_numbers = re.search(r'peak[:\s]+£(\d+)[\s/]*off[- ]peak[:\s]+£(\d+)', pricing_section_original, re.IGNORECASE)
+            if peak_offpeak_numbers:
+                if price_type != 'membership':
+                    return f"Peak: £{peak_offpeak_numbers.group(1)} / Off-Peak: £{peak_offpeak_numbers.group(2)}"
+        
+        # Membership pricing (separate patterns)
         if price_type == 'membership':
-            # Look for membership prices
-            patterns = [
-                r'membership[:\s]+£?(\d+)',
-                r'member[:\s]+£?(\d+)',
-                r'annual[:\s]+£?(\d+)',
+            membership_patterns = [
+                r'membership[:\s]+£(\d+)',
+                r'member[:\s]+£(\d+)',
+                r'annual[:\s]+£(\d+)',
             ]
-        elif price_type == '60':
-            patterns = [
-                r'60\s*min[utes]*[:\s]+£?(\d+)',
-                r'1\s*hour[:\s]+£?(\d+)',
-                r'hourly[:\s]+£?(\d+)',
-            ]
-        else:  # 90 min
-            patterns = [
-                r'90\s*min[utes]*[:\s]+£?(\d+)',
-                r'1\.5\s*hour[s]*[:\s]+£?(\d+)',
-            ]
+            for pattern in membership_patterns:
+                match = re.search(pattern, text_lower)
+                if match:
+                    return f"£{match.group(1)}"
+            return ""
         
-        for pattern in patterns:
-            match = re.search(pattern, text_lower)
-            if match:
-                return f"£{match.group(1)}"
-        
-        # Look for generic price indicators
-        if 'peak' in text_lower and '£' in text:
-            peak_match = re.search(r'peak[:\s]+([£\d\s]+)', text_lower)
-            if peak_match:
-                return clean_text(peak_match.group(1))
+        # Specific time-based pricing
+        if price_type == '60':
+            patterns = [
+                r'60\s*min[utes]*[:\s]+£(\d+)',
+                r'1\s*hour[:\s]+£(\d+)',
+            ]
+            for pattern in patterns:
+                match = re.search(pattern, text_lower)
+                if match:
+                    return f"£{match.group(1)}"
+        elif price_type == '90':
+            patterns = [
+                r'90\s*min[utes]*[:\s]+£(\d+)',
+                r'1\.5\s*hour[s]*[:\s]+£(\d+)',
+            ]
+            for pattern in patterns:
+                match = re.search(pattern, text_lower)
+                if match:
+                    return f"£{match.group(1)}"
         
         return ""
     
