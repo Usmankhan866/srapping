@@ -170,7 +170,8 @@ class PadelScraperOrchestrator:
             filename = f'data/padel_venues_{timestamp}.csv'
             
             df = pd.DataFrame(self.all_venues)
-            df.to_csv(filename, index=False)
+            # Fix character encoding issue by explicitly setting UTF-8
+            df.to_csv(filename, index=False, encoding='utf-8-sig')
             
             logger.info(f"Data saved to {filename}")
         except Exception as e:

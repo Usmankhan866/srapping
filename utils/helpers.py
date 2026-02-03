@@ -11,7 +11,7 @@ from bs4 import BeautifulSoup
 
 # Configuration
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-REQUEST_DELAY = 2
+REQUEST_DELAY = 0.5  # Reduced from 2 to 0.5 seconds for faster scraping
 
 # Setup logging
 logging.basicConfig(
@@ -119,44 +119,76 @@ def is_venue_open(status_text: str) -> str:
 def parse_court_count(text: str) -> str:
     """
     Extract number and type of courts from text
-    Returns formatted string like "3 Outdoor" or "11 Indoor + 5 Outdoor"
+    Returns formatted string like "3 Outdoor" or "11 Indoor + 2 Outdoor + 0 Covered"
     """
     if not text:
         return ""
     
     text_lower = text.lower()
-    results = []
     
-    # Look for specific patterns: "Outdoor 3", "Indoor: 5", "3 Outdoor Courts"
-    patterns = [
-        # Pattern: "Outdoor 3" or "Outdoor: 3" or "Outdoor3"
-        (r'outdoor[:\s]*(\d+)', 'Outdoor'),
-        (r'indoor[:\s]*(\d+)', 'Indoor'),
-        (r'covered[:\s]*(\d+)', 'Covered'),
-        # Pattern: "3 Outdoor" or "3 outdoor courts"
-        (r'(\d+)\s*outdoor', 'Outdoor'),
-        (r'(\d+)\s*indoor', 'Indoor'),
-        (r'(\d+)\s*covered', 'Covered'),
-    ]
+    # Initialize court counts
+    indoor_count = None
+    outdoor_count = None
+    covered_count = None
     
-    found_types = {}
-    for pattern, court_type in patterns:
-        matches = re.findall(pattern, text_lower)
-        if matches:
-            # Take the first match for each type
-            if court_type not in found_types:
-                found_types[court_type] = matches[0]
+    # Pattern 1: "11 Indoor" or "11 indoor courts" (number before type)
+    indoor_match = re.search(r'(\d+)\s*indoor(?:\s+courts?)?', text_lower)
+    if indoor_match:
+        indoor_count = int(indoor_match.group(1))
+    
+    # Pattern 2: "Indoor: 11" or "Indoor 11" (type before number) - only if not found yet
+    if indoor_count is None:
+        indoor_match = re.search(r'indoor[:\s]+(\d+)', text_lower)
+        if indoor_match:
+            indoor_count = int(indoor_match.group(1))
+    
+    # Pattern 1: "2 Outdoor" or "2 outdoor courts" (number before type)
+    outdoor_match = re.search(r'(\d+)\s*outdoor(?:\s+courts?)?', text_lower)
+    if outdoor_match:
+        outdoor_count = int(outdoor_match.group(1))
+    
+    # Pattern 2: "Outdoor: 2" or "Outdoor 2" (type before number) - only if not found yet
+    if outdoor_count is None:
+        outdoor_match = re.search(r'outdoor[:\s]+(\d+)', text_lower)
+        if outdoor_match:
+            outdoor_count = int(outdoor_match.group(1))
+    
+    # Pattern 1: "3 Covered" or "3 covered courts" (number before type)
+    covered_match = re.search(r'(\d+)\s*covered(?:\s+courts?)?', text_lower)
+    if covered_match:
+        covered_count = int(covered_match.group(1))
+    
+    # Pattern 2: "Covered: 3" or "Covered 3" (type before number) - only if not found yet
+    if covered_count is None:
+        covered_match = re.search(r'covered[:\s]+(\d+)', text_lower)
+        if covered_match:
+            covered_count = int(covered_match.group(1))
+    
+    # Special case: Handle "Indoor: X Outdoor: Y" format more carefully
+    # This prevents "Indoor: 5 Outdoor: 3" from being parsed as "5 Indoor + 5 Outdoor"
+    if 'indoor:' in text_lower and 'outdoor:' in text_lower:
+        # Re-extract with more specific patterns
+        indoor_match = re.search(r'indoor:\s*(\d+)', text_lower)
+        outdoor_match = re.search(r'outdoor:\s*(\d+)', text_lower)
+        if indoor_match:
+            indoor_count = int(indoor_match.group(1))
+        if outdoor_match:
+            outdoor_count = int(outdoor_match.group(1))
     
     # Build result string
-    for court_type in ['Indoor', 'Outdoor', 'Covered']:
-        if court_type in found_types:
-            count = found_types[court_type]
-            results.append(f"{count} {court_type}")
+    results = []
+    
+    if indoor_count is not None:
+        results.append(f"{indoor_count} Indoor")
+    if outdoor_count is not None:
+        results.append(f"{outdoor_count} Outdoor")
+    if covered_count is not None:
+        results.append(f"{covered_count} Covered")
     
     if results:
         return " + ".join(results)
     
-    # Fallback: look for just numbers
+    # Fallback: look for just numbers with "courts"
     simple_pattern = r'(\d+)\s*(?:padel\s*)?courts?'
     match = re.search(simple_pattern, text_lower)
     if match:
@@ -182,6 +214,11 @@ def create_venue_dict(
     Create standardized venue dictionary
     """
     from datetime import datetime
+    
+    # Use "Not Listed" for empty pricing fields to make it clear data was checked but not found
+    membership_pricing = membership_pricing if membership_pricing else "Not Listed"
+    pay_to_play_60min = pay_to_play_60min if pay_to_play_60min else "Not Listed"
+    pay_to_play_90min = pay_to_play_90min if pay_to_play_90min else "Not Listed"
     
     return {
         'venue_name': clean_text(venue_name),

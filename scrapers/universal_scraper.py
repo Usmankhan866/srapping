@@ -72,16 +72,21 @@ class UniversalVenueScraper:
         
         self.visited_urls.add(url)
         
-        logger.info(f"Scraping (depth {depth}): {url}")
+        # Progress indicator
+        progress_msg = f"[{len(self.visited_urls)}/{max_pages}] Scraping (depth {depth}): {url}"
+        logger.info(progress_msg)
         
         # Get page content
-        soup = get_soup(url)
+        soup = get_soup(url, delay=0.5)  # Faster delay
         if not soup:
             logger.warning(f"Failed to fetch: {url}")
             return
         
+        # Check if this is a listing page or individual venue page
+        is_venue_detail_page = '/padel-centres/' in url and url != self.base_url
+        
         # Extract venues from this page
-        page_venues = self._extract_venues_from_page(soup, url)
+        page_venues = self._extract_venues_from_page(soup, url, is_detail_page=is_venue_detail_page)
         if page_venues:
             self.venues.extend(page_venues)
             logger.info(f"  → Found {len(page_venues)} venues on this page")
@@ -89,25 +94,43 @@ class UniversalVenueScraper:
         # Find and follow relevant links if we haven't reached max depth
         if depth < max_depth:
             links = self._find_relevant_links(soup, url)
-            logger.info(f"  → Found {len(links)} relevant links to follow")
             
-            for link in links[:20]:  # Limit links per page
-                if len(self.visited_urls) >= max_pages:
-                    break
-                self._scrape_page(link, depth + 1, max_depth, max_pages)
+            # Prioritize venue detail pages - only follow those at depth 0
+            if depth == 0:
+                # At listing page level - follow ALL venue links
+                venue_links = [l for l in links if '/padel-centres/' in l]
+                other_links = [l for l in links if '/padel-centres/' not in l]
+                logger.info(f"  → Found {len(venue_links)} venue pages and {len(other_links)} other links")
+                
+                # Follow venue detail pages first (these have the data we want)
+                for link in venue_links:
+                    if len(self.visited_urls) >= max_pages:
+                        break
+                    self._scrape_page(link, depth + 1, max_depth, max_pages)
+            else:
+                # At deeper levels, be more selective
+                logger.info(f"  → Skipping link following at depth {depth} (already at venue page)")
     
-    def _extract_venues_from_page(self, soup: BeautifulSoup, source_url: str) -> List[Dict[str, Any]]:
+    def _extract_venues_from_page(self, soup: BeautifulSoup, source_url: str, is_detail_page: bool = False) -> List[Dict[str, Any]]:
         """
         Extract venue information from a single page using intelligent pattern matching
         
         Args:
             soup: BeautifulSoup object of the page
             source_url: URL of the page being scraped
+            is_detail_page: Whether this is an individual venue detail page
             
         Returns:
             List of venue dictionaries
         """
         venues = []
+        
+        # If this is a detail page, extract comprehensive data
+        if is_detail_page:
+            detail_venue = self._extract_from_detail_page(soup, source_url)
+            if detail_venue:
+                logger.info(f"  → Extracted detailed venue data from detail page")
+                return [detail_venue]
         
         # Strategy 1: Look for structured venue listings
         venue_candidates = self._find_venue_elements(soup)
@@ -140,6 +163,75 @@ class UniversalVenueScraper:
             venues.extend(list_venues)
         
         return venues
+    
+    def _extract_from_detail_page(self, soup: BeautifulSoup, source_url: str) -> Optional[Dict[str, Any]]:
+        """
+        Extract comprehensive venue data from an individual venue detail page
+        
+        Args:
+            soup: BeautifulSoup object of the detail page
+            source_url: URL of the detail page
+            
+        Returns:
+            A dictionary with the venue's detailed information, or None if extraction fails
+        """
+        try:
+            # Get all text for analysis
+            text = soup.get_text(' ', strip=True)
+            
+            # Extract venue name from h1 or title
+            venue_name = None
+            h1 = soup.find('h1')
+            if h1:
+                venue_name = clean_text(h1.get_text())
+            
+            if not venue_name or len(venue_name) < 3:
+                # Try page title
+                title = soup.find('title')
+                if title:
+                    title_text = title.get_text()
+                    # Remove common suffixes from title
+                    venue_name = title_text.split('|')[0].split('-')[0].strip()
+            
+            if not venue_name:
+                return None
+            
+            # Extract postcode
+            postcode = extract_postcode(text)
+            
+            # Extract address (more comprehensive for detail page)
+            full_address = self._extract_address(None, text, postcode)
+            
+            # Extract court count
+            court_info = parse_court_count(text)
+            
+            # Extract pricing with more detail page patterns
+            membership = self._extract_pricing(text, 'membership')
+            pay_60 = self._extract_pricing(text, '60')
+            pay_90 = self._extract_pricing(text, '90')
+            
+            # Determine operating status
+            operating_status = self._determine_status(text)
+            
+            # Create venue dictionary
+            venue = create_venue_dict(
+                venue_name=venue_name,
+                postcode=postcode or "",
+                full_address=full_address,
+                operating_status=operating_status,
+                number_of_courts=court_info,
+                membership_pricing=membership,
+                pay_to_play_60min=pay_60,
+                pay_to_play_90min=pay_90,
+                website_url=source_url,
+                source=source_url
+            )
+            
+            return venue
+            
+        except Exception as e:
+            logger.debug(f"Error extracting from detail page: {e}")
+            return None
     
     def _find_venue_elements(self, soup: BeautifulSoup) -> List:
         """
@@ -232,6 +324,15 @@ class UniversalVenueScraper:
             membership = self._extract_pricing(text, 'membership')
             pay_60 = self._extract_pricing(text, '60')
             pay_90 = self._extract_pricing(text, '90')
+            
+            # If no pricing found on listing, try to fetch from detail page
+            if not pay_60 and not pay_90 and venue_url and 'padel-centres/' in venue_url:
+                logger.debug(f"  Checking detail page for pricing: {venue_url}")
+                detail_data = self._fetch_detail_page_data(venue_url)
+                if detail_data:
+                    membership = membership or detail_data.get('membership', '')
+                    pay_60 = pay_60 or detail_data.get('pay_60', '')
+                    pay_90 = pay_90 or detail_data.get('pay_90', '')
             
             # Find venue-specific URL
             venue_url = None
@@ -392,6 +493,7 @@ class UniversalVenueScraper:
     def _extract_address(self, element, text: str, postcode: Optional[str]) -> str:
         """
         Extract full address from element or text
+        Format: "City, Postcode Region"
         """
         # Look for address elements
         if element:
@@ -405,8 +507,8 @@ class UniversalVenueScraper:
         if not postcode:
             return ""
         
-        # Extract just the city/town and postcode with region
-        # Pattern: "City, Postcode Region"
+        # Extract city/town and postcode with region
+        # Target format: "Southampton, SO16 0AU Hampshire"
         text_upper = text.upper()
         postcode_idx = text_upper.find(postcode)
         
@@ -414,33 +516,44 @@ class UniversalVenueScraper:
             # Get text before postcode (likely contains city)
             before_postcode = text[:postcode_idx].strip()
             
-            # Get last 1-2 words before postcode (likely city name)
+            # Get last words before postcode (city name)
             words_before = before_postcode.split()
-            city = ""
+            city_parts = []
             
-            # Take last word(s) that look like a city name (capitalized, not common words)
-            skip_words = ['book', 'online', 'played', 'this', 'court', 'completed', 'no', 'items', 'found']
-            for word in reversed(words_before[-5:]):  # Check last 5 words
+            # Skip words that are not part of city name
+            skip_words = ['book', 'online', 'played', 'this', 'court', 'completed', 'no', 'items', 
+                         'found', 'the', 'padel', 'club', 'at', 'centre', 'center']
+            
+            # Check last 5 words and take up to 2 city name words
+            for word in reversed(words_before[-5:]):
                 word_clean = word.strip('.,;:')
                 if word_clean and len(word_clean) > 2 and word_clean.lower() not in skip_words:
-                    city = word_clean
-                    break
+                    city_parts.insert(0, word_clean)
+                    if len(city_parts) >= 2:  # Maximum 2 words for city name
+                        break
+            
+            # Take only the last word if we got multiple (most likely the actual city)
+            city = city_parts[-1] if city_parts else ""
             
             # Get text after postcode (likely contains region)
             after_postcode = text[postcode_idx + len(postcode):].strip()
-            region_words = after_postcode.split()[:4]  # Take first few words after postcode
+            region_words = after_postcode.split()[:5]  # Take first few words after postcode
             
-            # Build clean address: "City, Postcode Region"
-            region = ""
+            # Build region string
+            region_parts = []
             for word in region_words:
                 word_clean = word.strip('.,;:')
                 # Stop at common delimiters
                 if word_clean.lower() in ['book', 'outdoor', 'indoor', 'covered', 'courts:', 'singles', 'play']:
                     break
-                if word_clean:
-                    region += word_clean + " "
+                # Include region words (Greater Manchester, West Yorkshire, etc.)
+                if word_clean and len(word_clean) > 1:
+                    region_parts.append(word_clean)
+                    # Stop after 2-3 words for region
+                    if len(region_parts) >= 3:
+                        break
             
-            region = region.strip()
+            region = " ".join(region_parts).strip()
             
             if city:
                 return f"{city}, {postcode} {region}".strip()
@@ -450,6 +563,39 @@ class UniversalVenueScraper:
         return ""
     
     def _extract_pricing(self, text: str, price_type: str) -> str:
+        return ""
+    
+    def _fetch_detail_page_data(self, url: str) -> Optional[Dict[str, str]]:
+        """
+        Fetch additional data from venue detail page
+        Returns dict with pricing and other info
+        """
+        try:
+            soup = get_soup(url, delay=1)  # Shorter delay for detail pages
+            if not soup:
+                return None
+            
+            text = soup.get_text(' ', strip=True)
+            
+            # Extract pricing
+            membership = self._extract_pricing(text, 'membership')
+            pay_60 = self._extract_pricing(text, '60')
+            pay_90 = self._extract_pricing(text, '90')
+            
+            if membership or pay_60 or pay_90:
+                logger.debug(f"  → Found pricing on detail page")
+                return {
+                    'membership': membership,
+                    'pay_60': pay_60,
+                    'pay_90': pay_90
+                }
+            
+            return None
+        except Exception as e:
+            logger.debug(f"  Error fetching detail page: {e}")
+            return None
+    
+    def _extract_pricing(self, text: str, price_type: str) -> str:
         """
         Extract pricing information from text
         """
@@ -457,30 +603,38 @@ class UniversalVenueScraper:
         original_text = text  # Keep original for £ symbol
         
         # Look for the pricing section first
-        pricing_section_match = re.search(r'pricing[:\s]+(.{0,150})', text_lower, re.IGNORECASE)
+        pricing_section_match = re.search(r'pricing[:\s]+(.{0,200})', text_lower, re.IGNORECASE)
         
         if pricing_section_match:
             pricing_section = pricing_section_match.group(1)
             pricing_section_original = original_text[pricing_section_match.start():pricing_section_match.end()]
             
             # Extract peak/off-peak pricing patterns
-            # Pattern 1: "Peak: ££ / Off-Peak: ££"
-            peak_offpeak = re.search(r'peak[:\s]+([£\s]+)[\s/]*off[- ]peak[:\s]+([£\s]+)', pricing_section_original, re.IGNORECASE)
+            # Pattern 1: "Peak: ££ / Off-Peak: ££" (symbols only)
+            peak_offpeak = re.search(r'peak[:\s]+([£\s]+)[\s/]*off[- ]?peak[:\s]+([£\s]+)', pricing_section_original, re.IGNORECASE)
             if peak_offpeak:
                 peak = peak_offpeak.group(1).strip()
                 offpeak = peak_offpeak.group(2).strip()
                 
-                if price_type == 'membership':
-                    return ""  # Peak/off-peak is not for membership
-                else:
-                    # Return formatted pricing
-                    return f"Peak: {peak} / Off-Peak: {offpeak}"
+                # Only return if we have actual content (not empty or just spaces)
+                if peak and offpeak and len(peak) > 0 and len(offpeak) > 0:
+                    if price_type == 'membership':
+                        pass  # Continue to check membership patterns below
+                    elif price_type in ['60', '90']:
+                        # Return formatted pricing
+                        return f"Peak: {peak} / Off-Peak: {offpeak}"
             
-            # Pattern 2: "Peak: £XX / Off-Peak: £XX"
-            peak_offpeak_numbers = re.search(r'peak[:\s]+£(\d+)[\s/]*off[- ]peak[:\s]+£(\d+)', pricing_section_original, re.IGNORECASE)
+            # Pattern 2: "Peak: £XX / Off-Peak: £XX" (with numbers)
+            peak_offpeak_numbers = re.search(r'peak[:\s]+£(\d+)[\s/]*off[- ]?peak[:\s]+£(\d+)', pricing_section_original, re.IGNORECASE)
             if peak_offpeak_numbers:
-                if price_type != 'membership':
+                if price_type in ['60', '90']:
                     return f"Peak: £{peak_offpeak_numbers.group(1)} / Off-Peak: £{peak_offpeak_numbers.group(2)}"
+            
+            # Pattern 3: Just "Peak: ££" or "Off-Peak: ££" alone
+            if price_type in ['60', '90']:
+                peak_only = re.search(r'peak[:\s]+([£\d\s]+)', pricing_section_original, re.IGNORECASE)
+                if peak_only:
+                    return f"Peak: {peak_only.group(1).strip()}"
         
         # Membership pricing (separate patterns)
         if price_type == 'membership':
@@ -488,18 +642,19 @@ class UniversalVenueScraper:
                 r'membership[:\s]+£(\d+)',
                 r'member[:\s]+£(\d+)',
                 r'annual[:\s]+£(\d+)',
+                r'yearly[:\s]+£(\d+)',
             ]
             for pattern in membership_patterns:
                 match = re.search(pattern, text_lower)
                 if match:
                     return f"£{match.group(1)}"
-            return ""
         
-        # Specific time-based pricing
+        # Specific time-based pricing patterns
         if price_type == '60':
             patterns = [
                 r'60\s*min[utes]*[:\s]+£(\d+)',
                 r'1\s*hour[:\s]+£(\d+)',
+                r'per\s*hour[:\s]+£(\d+)',
             ]
             for pattern in patterns:
                 match = re.search(pattern, text_lower)
@@ -514,6 +669,14 @@ class UniversalVenueScraper:
                 match = re.search(pattern, text_lower)
                 if match:
                     return f"£{match.group(1)}"
+        
+        # Generic price pattern as fallback (for any type)
+        if price_type in ['60', '90']:
+            # Look for "from £XX" or just "£XX" near pricing section
+            price_fallback = re.search(r'from\s+£(\d+)|£(\d+)\s*(?:per|/)', text_lower)
+            if price_fallback:
+                price = price_fallback.group(1) or price_fallback.group(2)
+                return f"£{price}"
         
         return ""
     
@@ -535,7 +698,7 @@ class UniversalVenueScraper:
         if name_len < 3 or name_len > 200:
             return False
         
-        # Skip EXACT navigation menu items (not substrings)
+        # Skip EXACT navigation menu items and invalid entries
         skip_exact = [
             'court finder', 
             'join tpd', 
@@ -543,28 +706,40 @@ class UniversalVenueScraper:
             'edit profile',
             'login',
             'sign up',
-            'my account'
+            'my account',
+            'what\'s going on:',
+            'convenient location',
+            'follow',
+            'facilities',
+            'book now',
+            'opening hours'
         ]
-        name_lower = venue_name.lower()
+        name_lower = venue_name.lower().strip(':').strip()
         if name_lower in skip_exact:
             return False
         
+        # Skip if name ends with colon (usually a label, not a venue)
+        if venue_name.strip().endswith(':'):
+            return False
+        
         # Accept any venue with reasonable name length
-        # No need for strict postcode/keyword requirements since we're using pattern matching
         return True
     
     def _find_relevant_links(self, soup: BeautifulSoup, current_url: str) -> List[str]:
         """
         Find links on the page that are likely to contain more venue information
         PRIORITIZE individual venue detail pages over listing pages
+        Also includes pagination links to ensure ALL listings are scraped
         """
         relevant_links = []
         detail_page_links = []  # Higher priority
+        pagination_links = []  # Medium priority - to get more listings
         listing_page_links = []  # Lower priority
         
         # Keywords that indicate venue-related pages
         detail_keywords = ['padel-centres/', '/venue/', '/club/', '/location/', '/centre/', '/center/']
         listing_keywords = ['find', 'search', 'directory', 'courts', 'venues']
+        pagination_keywords = ['page', '?p=', '&p=', '/p/', 'page=', 'page/', 'paged']
         
         all_links = soup.find_all('a', href=True)
         
@@ -591,9 +766,13 @@ class UniversalVenueScraper:
             if any(keyword in url_lower for keyword in detail_keywords):
                 detail_page_links.append(full_url)
             
-            # PRIORITY 2: Listing/directory pages
+            # PRIORITY 2: Pagination links (to get more venue listings)
+            elif any(keyword in url_lower for keyword in pagination_keywords) or link_text in ['next', 'next page', '>', '»', 'load more']:
+                pagination_links.append(full_url)
+            
+            # PRIORITY 3: Listing/directory pages
             elif any(keyword in url_lower or keyword in link_text for keyword in listing_keywords):
                 listing_page_links.append(full_url)
         
-        # Return detail pages first, then listing pages
-        return detail_page_links + listing_page_links
+        # Return detail pages first, then pagination, then listing pages
+        return detail_page_links + pagination_links + listing_page_links
